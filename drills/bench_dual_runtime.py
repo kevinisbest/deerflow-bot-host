@@ -50,10 +50,8 @@ from deerflow.community.vefaas_sandbox import VeFaaSClient, provider as provider
 from drills.fixtures import until  # noqa: E402
 from unit.ov_outbox import OutboxFlusher, UnitOutboxStore  # noqa: E402
 
-WIRE_CONTRACT_PATH = Path(
-    '/Users/bytedance/.gemini/antigravity/scratch/pi-durable-arch-study/bot_unit_wire_contract.json'
-)
-PI_SIDECAR_DIR = Path('/Users/bytedance/.gemini/antigravity/scratch/pi-durable-bot-sidecar')
+WIRE_CONTRACT_PATH = ROOT / 'docs/pi_durable/bot_unit_wire_contract.json'
+PI_SIDECAR_DIR = ROOT / 'pi_sidecar'
 
 
 # ---------------------------------------------------------------------------

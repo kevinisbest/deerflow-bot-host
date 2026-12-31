@@ -39,7 +39,7 @@ SOURCE = ROOT / os.environ.get('DEERFLOW_RUNTIME', '.runtime') / 'backend'
 PI_SIDECAR_SERVER = Path(
     os.environ.get(
         'BOT_PI_DURABLE_SERVER',
-        '/Users/bytedance/.gemini/antigravity/scratch/pi-durable-bot-sidecar/src/server.ts',
+        str(ROOT / 'pi_sidecar/src/server.ts'),
     )
 )
 NODE_EXECUTABLE = os.environ.get('BOT_NODE_EXECUTABLE', 'node')

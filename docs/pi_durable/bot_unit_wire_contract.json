@@ -1,0 +1,690 @@
+{
+  "schema_version": "1.0.0",
+  "contract_name": "deerflow-bot-unit-wire-contract",
+  "description": "Framework-agnostic BotRuntime / Bot Unit filesystem, SQLite wal/full, HTTP control/data-plane, and Host Broker wire contract decoupling deerflow-bot-host from any in-process agent SDK (Python 2.x LangGraph or TypeScript @earendil-works/pi-durable).",
+  "baseline_references": {
+    "runtime": "bot_host/units/runtime.py",
+    "consumer": "bot_host/edge/consumer.py",
+    "pump": "bot_host/edge/pump.py",
+    "host": "bot_host/edge/host.py",
+    "launcher": "unit/launch.py",
+    "unit_plugin": "unit/bot.py",
+    "items": "unit/items.py",
+    "ov_outbox": "unit/ov_outbox.py",
+    "model_proxy": "bot_host/units/model_proxy.py",
+    "sentinel": "bot_host/units/sentinel.py",
+    "vefaas_cells": "bot_host/units/vefaas_cells.py",
+    "ov_memory_proxy": "bot_host/units/ov_memory_proxy.py"
+  },
+  "logical_lifecycle_primitives": [
+    {
+      "id": "L1_provision",
+      "method": "BotRuntime.provision()",
+      "source_ref": "bot_host/units/runtime.py:145-153",
+      "preconditions": [
+        "If control.db generations ledger has confirmed > 0, <unit_root>/.generation and non-empty <unit_root>/db/deerflow.db MUST exist and satisfy confirmed <= marker.issued <= ledger.issued with matching unit UUID."
+      ],
+      "effects": [
+        "Creates <unit_root>/db directory on first unconfirmed boot only; refuses mismatched or rolled-back unit roots without consuming a new generation epoch."
+      ]
+    },
+    {
+      "id": "L2_attach_volume",
+      "method": "BotRuntime.attach_volume()",
+      "source_ref": "bot_host/units/runtime.py:155-162",
+      "preconditions": [
+        "Unit is not currently attached by this runtime instance."
+      ],
+      "effects": [
+        "Acquires exclusive POSIX flock on host-side <unit_root>.lock (outside unit root).",
+        "Probes exclusive POSIX flock on <unit_root>/.writer to prove no stale unit writer process still holds the volume; releases .lock on failure."
+      ]
+    },
+    {
+      "id": "L3_resume",
+      "method": "BotRuntime.resume()",
+      "source_ref": "bot_host/units/runtime.py:245-286",
+      "preconditions": [
+        "Volume attached (.lock held) and no child process running."
+      ],
+      "effects": [
+        "Issues fresh per-boot secrets: BOOT_PERMIT (with ledger generation {unit, issued, confirmed, nonce}), BOT_SESSION, DEER_FLOW_INTERNAL_AUTH_TOKEN.",
+        "Admits per-boot broker capability keys: WRITE_KEY (sentinel), MEMORY_KEY (ov_memory_proxy), MODEL_KEY (model_proxy), CELL_KEY (cells / vefaas_cells).",
+        "Writes <unit_root>/.permit and spawns single-worker unit server on 127.0.0.1:<free_port> (range 20000..31999) with cwd=<unit_root>.",
+        "Unit process acquires exclusive flock on <unit_root>/.writer (writing its PID), verifies & unlinks .permit, atomically advances & fsyncs .generation, opens db/deerflow.db in wal/full mode, and marks any dead-boot in-flight runs as error/orphan_recovered.",
+        "Host polls GET /health/ready, signs in via POST /api/v1/auth/login/local (or /api/v1/auth/initialize on first boot) to obtain csrf_token cookie, verifies GET /api/bot-unit/generation and GET /api/bot-unit/policy with x-boot, and verifies GET /api/bot-unit/sqlite reports wal/full for application, checkpointer, store, and sync-0."
+      ]
+    },
+    {
+      "id": "L4_admit_and_poll_turn",
+      "method": "consumer.deliver(job) via Pump.attempt(event)",
+      "source_ref": "bot_host/edge/consumer.py:88-137, bot_host/edge/pump.py:310-377",
+      "preconditions": [
+        "Unit resumed and sqlite verified; Pump recorded prepare_admission(bot, seq, attempt) in control.db."
+      ],
+      "effects": [
+        "POST /api/bot-unit/admit (owner bot-* thread) or POST /api/bot-unit/admit-external (external ext-* thread) with x-boot and x-csrf-token.",
+        "Consumer prints {run_id, interrupted} to Pump; Pump persists record_import in control.db and writes 'imported' back to consumer stdin.",
+        "Consumer polls GET /api/threads/{thread}/runs/{run_id} until status leaves ('pending', 'running').",
+        "On status == 'success': reads visible AI reply from GET /api/threads/{thread}/runs/{run_id}/messages via unit/answers.py:answer_text; owner turns atomically commit turns + memory_outbox row in db/deerflow.db (wal/full).",
+        "On status != 'success' (e.g. error/orphan_recovered after crash): Pump invokes store.retry_orphan(bot, seq, attempt, run_id) to advance attempt+1 without losing or duplicating chat delivery."
+      ]
+    },
+    {
+      "id": "L5_items_crud",
+      "method": "BotRuntime.items(change=None)",
+      "source_ref": "bot_host/units/runtime.py:358-380, unit/items.py:1-149",
+      "preconditions": [
+        "Unit running between turns (served exclusively on Pump thread)."
+      ],
+      "effects": [
+        "GET /api/bot-unit/items returns bounded (<=256 KiB) JSON list of all open Items (created_at ASC) plus up to 20 most recently closed Items (updated_at DESC).",
+        "POST /api/bot-unit/items executes idempotent create or 6-state move inside BEGIN IMMEDIATE after verifying PRAGMA journal_mode=='wal' and PRAGMA synchronous==2 on the active connection."
+      ]
+    },
+    {
+      "id": "L6_drain",
+      "method": "BotRuntime.drain(timeout=40, grace=20)",
+      "source_ref": "bot_host/units/runtime.py:331-356, 611-647",
+      "preconditions": [
+        "Unit status() == 'running' and idle timer elapsed."
+      ],
+      "effects": [
+        "Calls mem_proxy.begin_drain(root).",
+        "POST /api/lifecycle/drain (with control headers) flips unit into draining state: GET /health/ready and all Run admissions immediately return HTTP 503 with code 'gateway_draining'.",
+        "Revokes WRITE_KEY on sentinel (VeFaaSCellRuntime) so no new external writes can start.",
+        "POST /api/lifecycle/wait-drained waits for active Runs and background tasks to finish.",
+        "VeFaaSCellRuntime calls broker.revoke_and_drain(root): mirrors remote workspace/outputs back to <unit_root>/home, revokes CELL_KEY, kills remote sandboxes, and verifies DescribeSandbox absence.",
+        "POST /api/bot-unit/drain flushes all pending/inflight/failed memory_outbox rows to ov_memory_proxy (:1933) while MEMORY_KEY is still valid."
+      ]
+    },
+    {
+      "id": "L7_pause",
+      "method": "BotRuntime.pause()",
+      "source_ref": "bot_host/units/runtime.py:394-425",
+      "preconditions": [
+        "Unit running, exited, or partially started."
+      ],
+      "effects": [
+        "Revokes MCP catalog key and sentinel WRITE_KEY first.",
+        "Sends SIGTERM (or docker stop), waits up to 60s (SIGKILL fallback), closes HTTP client, and runs _gone() (confirming container/remote cell absence while .lock is still held).",
+        "In finally block AFTER unit exit: revokes catalog model key, MEMORY_KEY (ov_memory_proxy), and MODEL_KEY (model_proxy) with socket.SHUT_RDWR.",
+        "Releases host <unit_root>.lock lease; memory footprint drops to 0 MiB RSS."
+      ]
+    },
+    {
+      "id": "L8_destroy",
+      "method": "BotRuntime.destroy()",
+      "source_ref": "bot_host/units/runtime.py:516-534, 653-699",
+      "preconditions": [
+        "Bot marked deleting=1 in control.db."
+      ],
+      "effects": [
+        "Immediately revokes WRITE_KEY, CELL_KEY (close_sockets=True), and MEMORY_KEY (SHUT_RDWR).",
+        "Stops unit process, evicts any orphan .writer holder via SIGKILL, and acquires <unit_root>.lock.",
+        "VeFaaSCellRuntime executes 6-step broker.delete_unit(root) (failing closed with 409 writer_fenced while keeping .lock if any remote sandbox is unconfirmed).",
+        "Executes mem_proxy.erase_unit(unit_scope, root) emitting verifiable tomb_<proof_sha256[:24]> tombstone receipt after purging remote :1933 sessions, proxy_receipts, unit_sessions, and local memory_outbox.",
+        "Removes <unit_root>, .snapshot, and host sidecars (.login, .log, .lock); verifies runtime.residue() == [] before control.db finish_delete(bot)."
+      ]
+    }
+  ],
+  "boot_and_filesystem_invariants": {
+    "unit_root_cwd_required": true,
+    "host_side_files_outside_unit_root": [
+      "<unit_root>.lock",
+      "<unit_root>.login",
+      "<unit_root>.log",
+      "<unit_root>.snapshot"
+    ],
+    "writer_lock": {
+      "path": "<unit_root>/.writer",
+      "mechanism": "POSIX fcntl.flock(fd, LOCK_EX | LOCK_NB)",
+      "content": "<decimal_pid>\\n",
+      "inheritance": "File descriptor MUST remain open for the entire lifetime of the unit HTTP server process so attach_volume() and _evict() accurately detect live writers."
+    },
+    "boot_permit": {
+      "path": "<unit_root>/.permit",
+      "env_var": "BOOT_PERMIT",
+      "verification": "Constant-time digest match between file content and BOOT_PERMIT env var; env var popped and .permit unlinked before serving traffic."
+    },
+    "generation_marker": {
+      "path": "<unit_root>/.generation",
+      "format": {
+        "unit": "string (registration UUID)",
+        "issued": "integer >= 1",
+        "confirmed": "integer >= 0"
+      },
+      "monotonic_rule": "previous.unit == permit.unit AND permit.confirmed <= previous.issued < permit.issued",
+      "durability": "Write to .generation-<random_hex>, flush + fsync(file_fd), atomic rename to .generation, fsync(unit_root_dir_fd)."
+    },
+    "database_file": {
+      "path": "<unit_root>/db/deerflow.db",
+      "subsequent_boot_check": "Must exist, be a regular non-symlink file, and have size > 0 whenever ledger.confirmed > 0."
+    },
+    "workspace_path_mapping": {
+      "virtual_prefix": "/mnt/user-data",
+      "host_template": "<unit_root>/home/users/<owner_or_user_id>/threads/<thread_id>/user-data/{workspace,uploads,outputs}",
+      "no_symlinks": true
+    }
+  },
+  "sqlite_durability_invariants": {
+    "endpoint": "GET /api/bot-unit/sqlite",
+    "required_headers": ["x-boot"],
+    "required_keys": ["application", "checkpointer", "store", "sync-0"],
+    "required_value": "wal/full",
+    "key_and_value_pattern": "^[a-z0-9/-]{1,32}$",
+    "max_response_bytes": 4096,
+    "live_pragma_checks": {
+      "journal_mode": "wal",
+      "synchronous": 2,
+      "busy_timeout_min_ms": 5000,
+      "secure_delete": 1
+    },
+    "anti_cheat_rule": "Endpoint MUST execute PRAGMA journal_mode and PRAGMA synchronous on active database connection(s) at request time; hardcoded 'wal/full' strings violate negative-control durability drills (drills/durable.py).",
+    "pi_durable_gotcha": "@earendil-works/chord/sqlite/node openNodeSqliteDatabase() defaults to PRAGMA synchronous = NORMAL (1); TS sidecar MUST explicitly execute PRAGMA synchronous = FULL (2) on DatabaseSync.",
+    "colocated_tables": [
+      "turns",
+      "memory_outbox",
+      "bot_unit_items",
+      "bot_unit_item_requests"
+    ]
+  },
+  "auth_and_security_headers": {
+    "boot_fence_header": {
+      "name": "x-boot",
+      "env_source": "BOT_SESSION",
+      "comparison": "constant-time digest compare",
+      "failure_status": 403,
+      "required_on_prefix": "/api/bot-unit/"
+    },
+    "csrf": {
+      "cookie_name": "csrf_token",
+      "header_name": "x-csrf-token",
+      "issued_by": [
+        "POST /api/v1/auth/login/local",
+        "POST /api/v1/auth/initialize"
+      ]
+    },
+    "internal_control_header": {
+      "name": "x-deerflow-internal-token",
+      "env_source": "DEER_FLOW_INTERNAL_AUTH_TOKEN",
+      "used_on": [
+        "POST /api/lifecycle/drain",
+        "POST /api/lifecycle/wait-drained"
+      ]
+    },
+    "forbidden_unit_secrets": [
+      "BOT_MODEL_API_KEY",
+      "BOT_OV_API_KEY",
+      "BOT_VEFAAS_ADMIN_KEY",
+      "VEFAAS_ACCESS_KEY",
+      "VEFAAS_SECRET_KEY",
+      "VOLC_ACCESSKEY",
+      "VOLC_SECRETKEY"
+    ]
+  },
+  "http_endpoints": [
+    {
+      "id": "health_liveness",
+      "method": "GET",
+      "path": "/health",
+      "auth": "none",
+      "active_status": 200,
+      "draining_status": 200,
+      "response_required_type": "object",
+      "source_ref": "drills/drain.py:33"
+    },
+    {
+      "id": "health_readiness",
+      "method": "GET",
+      "path": "/health/ready",
+      "auth": "none",
+      "active_status": 200,
+      "draining_status": 503,
+      "draining_error_body": {
+        "detail": {
+          "code": "gateway_draining"
+        }
+      },
+      "source_ref": "bot_host/units/runtime.py:317, drills/drain.py:33"
+    },
+    {
+      "id": "auth_login_local",
+      "method": "POST",
+      "path": "/api/v1/auth/login/local",
+      "auth": "none",
+      "request_content_type": "application/x-www-form-urlencoded",
+      "request_fields": ["username", "password"],
+      "active_status": 200,
+      "uninitialized_or_invalid_status": 401,
+      "sets_cookie": "csrf_token",
+      "source_ref": "bot_host/units/runtime.py:326-327"
+    },
+    {
+      "id": "auth_initialize",
+      "method": "POST",
+      "path": "/api/v1/auth/initialize",
+      "auth": "none",
+      "request_content_type": "application/json",
+      "request_fields": ["email", "password"],
+      "active_status": 200,
+      "already_initialized_status": [403, 409],
+      "sets_cookie": "csrf_token",
+      "invariant": "Succeeds at most once per unit volume, claiming the sole administrator account.",
+      "source_ref": "bot_host/units/runtime.py:328-331"
+    },
+    {
+      "id": "bot_unit_generation",
+      "method": "GET",
+      "path": "/api/bot-unit/generation",
+      "auth": "x-boot",
+      "active_status": 200,
+      "draining_status": 200,
+      "response_fields_when_managed": ["unit", "issued", "confirmed"],
+      "response_when_unmanaged": null,
+      "source_ref": "bot_host/units/runtime.py:272-274, unit/bot.py:424-427"
+    },
+    {
+      "id": "bot_unit_policy",
+      "method": "GET",
+      "path": "/api/bot-unit/policy",
+      "auth": "x-boot",
+      "active_status": 200,
+      "draining_status": 200,
+      "response_description": "Exact JSON value of BOT_POLICY (with avatar stripped by Host) or null.",
+      "source_ref": "bot_host/units/runtime.py:276-278, unit/bot.py:430-433"
+    },
+    {
+      "id": "bot_unit_sqlite",
+      "method": "GET",
+      "path": "/api/bot-unit/sqlite",
+      "auth": "x-boot",
+      "active_status": 200,
+      "draining_status": 200,
+      "response_exact_required_entries": {
+        "application": "wal/full",
+        "checkpointer": "wal/full",
+        "store": "wal/full",
+        "sync-0": "wal/full"
+      },
+      "source_ref": "bot_host/units/runtime.py:287-306, unit/bot.py:436-465"
+    },
+    {
+      "id": "bot_unit_health",
+      "method": "GET",
+      "path": "/api/bot-unit/health",
+      "auth": "x-boot",
+      "active_status": 200,
+      "draining_status": 200,
+      "response_required_fields": {
+        "durability_mode": "string (wal/full)",
+        "drain_state": "string (active | draining | drained)",
+        "active_tasks": "integer >= 0",
+        "outbox_committed": "integer >= 0",
+        "ov_flushed": "integer >= 0",
+        "outbox_pending": "integer >= 0",
+        "outbox_failed": "integer >= 0"
+      },
+      "response_optional_fields": {
+        "runtime": "string"
+      },
+      "source_ref": "unit/bot.py:194-210, 468-472"
+    },
+    {
+      "id": "bot_unit_admit_owner",
+      "method": "POST",
+      "path": "/api/bot-unit/admit",
+      "auth": "x-boot",
+      "request_required_fields": ["bot", "thread", "seq", "text"],
+      "request_optional_fields": ["source", "attempt", "run_id", "external"],
+      "thread_prefix_invariant": "bot-",
+      "wrong_thread_status": 422,
+      "busy_thread_status": 409,
+      "busy_thread_substring": "already has an active run",
+      "draining_status": 503,
+      "draining_error_code": "gateway_draining",
+      "active_status": 200,
+      "idempotency_key_formula": "{bot}/{seq} or {bot}/{seq}/{attempt}",
+      "response_required_fields": ["thread_id", "run_id", "status", "assistant_id", "stop_reason"],
+      "source_ref": "bot_host/edge/consumer.py:67-105, unit/bot.py:483-513"
+    },
+    {
+      "id": "bot_unit_admit_external",
+      "method": "POST",
+      "path": "/api/bot-unit/admit-external",
+      "auth": "x-boot",
+      "request_required_fields": ["bot", "thread", "seq", "text"],
+      "request_optional_fields": ["source", "attempt", "run_id", "external"],
+      "thread_prefix_invariant": "ext-",
+      "wrong_thread_status": 422,
+      "busy_thread_status": 409,
+      "draining_status": 503,
+      "draining_error_code": "gateway_draining",
+      "active_status": 200,
+      "isolation_invariants": [
+        "assistant_id MUST be 'external'.",
+        "Zero tools offered or executable (tool calls blocked/stripped).",
+        "Zero access to owner NotebookDoc / DeerMem facts.",
+        "Zero writes to local memory_outbox or Host ov_memory_proxy (Proxy also enforces 403 on ext-*)."
+      ],
+      "source_ref": "bot_host/edge/consumer.py:98, unit/bot.py:527-540"
+    },
+    {
+      "id": "bot_unit_items_list",
+      "method": "GET",
+      "path": "/api/bot-unit/items",
+      "auth": "x-boot",
+      "active_status": 200,
+      "draining_status": 200,
+      "response_required_type": "array",
+      "item_fields": ["id", "title", "state", "prompt", "revision", "created_at", "updated_at"],
+      "source_ref": "bot_host/units/runtime.py:358-380, unit/items.py:139-149"
+    },
+    {
+      "id": "bot_unit_items_mutate",
+      "method": "POST",
+      "path": "/api/bot-unit/items",
+      "auth": "x-boot",
+      "active_status": 200,
+      "refusal_statuses": [404, 409, 422, 503],
+      "refusal_body_schema": {
+        "detail": "string"
+      },
+      "state_machine": {
+        "planned": ["in_progress", "waiting", "needs_you", "canceled"],
+        "in_progress": ["waiting", "needs_you", "done", "canceled"],
+        "waiting": ["in_progress", "needs_you", "canceled"],
+        "needs_you": ["in_progress", "waiting", "canceled"],
+        "done": [],
+        "canceled": []
+      },
+      "limits": {
+        "max_title_chars": 200,
+        "max_prompt_chars": 500,
+        "max_open_items": 100,
+        "max_needs_you_prompts": 3,
+        "recent_closed_returned": 20
+      },
+      "source_ref": "unit/items.py:12-136, unit/bot.py:551-563"
+    },
+    {
+      "id": "bot_unit_drain",
+      "method": "POST",
+      "path": "/api/bot-unit/drain",
+      "auth": "x-boot",
+      "request_optional_fields": ["timeout"],
+      "drained_status": 200,
+      "timeout_status": 504,
+      "response_required_fields": [
+        "outcome",
+        "durability_mode",
+        "drain_state",
+        "active_tasks",
+        "outbox_committed",
+        "ov_flushed",
+        "outbox_pending",
+        "outbox_failed"
+      ],
+      "source_ref": "bot_host/units/runtime.py:331-337, unit/bot.py:475-480"
+    },
+    {
+      "id": "lifecycle_begin_drain",
+      "method": "POST",
+      "path": "/api/lifecycle/drain",
+      "auth": "x-csrf-token + x-deerflow-internal-token",
+      "active_status": 200,
+      "effects": "Immediately seals native and bot-unit Run admissions with 503 gateway_draining and flips GET /health/ready to 503.",
+      "source_ref": "bot_host/units/runtime.py:344, 624, drills/drain.py:33-43"
+    },
+    {
+      "id": "lifecycle_wait_drained",
+      "method": "POST",
+      "path": "/api/lifecycle/wait-drained",
+      "auth": "x-csrf-token + x-deerflow-internal-token",
+      "request_optional_fields": ["timeout"],
+      "drained_status": 200,
+      "timeout_statuses": [503, 504],
+      "response_required_fields": ["outcome"],
+      "allowed_outcomes": ["drained", "timeout"],
+      "source_ref": "bot_host/units/runtime.py:347-350, 628-634"
+    },
+    {
+      "id": "thread_runs_list",
+      "method": "GET",
+      "path": "/api/threads/{thread}/runs",
+      "auth": "session_cookie_or_x_boot",
+      "active_status": 200,
+      "response_required_type": "array",
+      "run_item_fields": ["run_id", "thread_id", "status", "stop_reason"],
+      "source_ref": "drills/crash.py:61, 86, 128"
+    },
+    {
+      "id": "thread_run_status",
+      "method": "GET",
+      "path": "/api/threads/{thread}/runs/{run_id}",
+      "auth": "session_cookie_or_x_boot",
+      "active_status": 200,
+      "response_required_fields": ["run_id", "status"],
+      "allowed_statuses": ["pending", "running", "success", "error", "timeout", "interrupted"],
+      "orphan_recovery_invariant": "Any Run from a terminated boot left in pending/running MUST report status='error', stop_reason='orphan_recovered' upon unit restart.",
+      "source_ref": "bot_host/edge/consumer.py:42-57, 113-128"
+    },
+    {
+      "id": "thread_run_messages",
+      "method": "GET",
+      "path": "/api/threads/{thread}/runs/{run_id}/messages",
+      "auth": "session_cookie_or_x_boot",
+      "active_status": 200,
+      "response_schema": {
+        "data": [
+          {
+            "id": "string",
+            "content": {
+              "type": "ai",
+              "content": "string | content_block[]",
+              "additional_kwargs": "object (well-formed per unit/answers.py)",
+              "response_metadata": "object (well-formed per unit/answers.py)"
+            }
+          }
+        ]
+      },
+      "source_ref": "bot_host/edge/consumer.py:21-34, 59-64, unit/answers.py:39-52"
+    },
+    {
+      "id": "owner_memory_facts",
+      "method": "GET",
+      "path": "/api/memory",
+      "auth": "session_cookie_or_x_boot",
+      "active_status": 200,
+      "response_schema": {
+        "facts": [
+          {
+            "content": "string"
+          }
+        ]
+      },
+      "source_ref": "drills/crash.py:20, drills/drain.py:28"
+    }
+  ],
+  "host_broker_contracts": {
+    "model_proxy": {
+      "env_vars": ["MODEL_URL", "MODEL_KEY", "MODEL_NAME"],
+      "endpoint": "POST ${MODEL_URL}/chat/completions",
+      "auth_header": "Authorization: Bearer ${MODEL_KEY}",
+      "invariants": [
+        "Request JSON body MUST contain exact 'model': MODEL_NAME (403 model not allowed otherwise).",
+        "Max 8 concurrent requests per unit (429 otherwise).",
+        "Revoked with socket.SHUT_RDWR in pause() finally block AFTER shutdown/drain completes."
+      ]
+    },
+    "sentinel_external_write": {
+      "env_vars": ["WRITE_URL", "WRITE_KEY"],
+      "endpoint": "POST ${WRITE_URL}",
+      "auth_header": "Authorization: Bearer ${WRITE_KEY}",
+      "request_fields": ["resource", "content"],
+      "response_statuses": ["accepted", "rejected", "unknown", "fenced"],
+      "invariants": [
+        "Host injects Idempotency-Key: <intent> and Bearer token from grant token_file.",
+        "Any HTTP 5xx or transport failure marks resource '<grant>[/<key>]' fenced ('unknown') in control.db until operator settles intent.",
+        "WRITE_KEY is the FIRST key revoked on pause(), drain(), revoke(), and destroy()."
+      ]
+    },
+    "vefaas_cells_s5_broker": {
+      "env_vars": ["CELL_URL", "CELL_KEY"],
+      "unit_endpoints": [
+        "POST ${CELL_URL}/api/sandboxes",
+        "GET ${CELL_URL}/api/sandboxes",
+        "GET ${CELL_URL}/api/sandboxes/{sandbox_id}",
+        "GET ${CELL_URL}/api/sandboxes/{sandbox_id}/presence",
+        "DELETE ${CELL_URL}/api/sandboxes/{sandbox_id}"
+      ],
+      "sandbox_data_plane_endpoint": "POST ${sandbox_url}/v1/shell/exec",
+      "auth_header": "X-API-Key: ${CELL_KEY}",
+      "host_admin_endpoints": [
+        "POST ${CELL_URL}/api/units/{unit_scope}/drain",
+        "DELETE ${CELL_URL}/api/units/{unit_scope}",
+        "DELETE ${CELL_URL}/api/sandboxes/{sandbox_id}/recovery?pod_uid={generation}"
+      ],
+      "invariants": [
+        "Unit key accessing /api/units/* or /recovery returns 403.",
+        "validate_thread_dirs enforces <unit_root>/home/users/<user_id>/threads/<thread_id>/user-data/{workspace,uploads,outputs} with zero symlinks.",
+        "Unconfirmed KillSandbox or active mirror/snapshot returns 409 writer_fenced and keeps host .lock held."
+      ]
+    },
+    "ov_memory_proxy": {
+      "env_vars": ["MEMORY_URL", "MEMORY_KEY", "BOT_UNIT_SCOPE", "BOT_OV_OWNER_ID", "BOT_OV_TENANT_ID"],
+      "unit_endpoints": [
+        "GET ${MEMORY_URL}/health",
+        "POST ${MEMORY_URL}/recall",
+        "POST ${MEMORY_URL}/outbox/batch"
+      ],
+      "auth_header": "Authorization: Bearer ${MEMORY_KEY}",
+      "session_id_formula": "df_<sha256(namespace + NUL + [tenant_id + NUL] + owner_user_id + NUL + canonical_peer_id + NUL + thread_id)[:48]>",
+      "sequence_digest_formula": "sha256(concat(uint64_be(len(sig_i)) + sig_i for sig_i in message_signatures))",
+      "invariants": [
+        "Strict 403 rejection on ext-* threads, 'external' peer_id, foreign unit_scope, or cross-unit session_id.",
+        "Idempotent deduplication via proxy_receipts ('duplicate_ignored') before forwarding to OpenViking :1933.",
+        "MEMORY_KEY remains valid throughout S3 drain outbox flush and is revoked with socket.SHUT_RDWR after unit exit (or immediately on owner revoke / delete).",
+        "Host-only 5-step erase_unit emits tomb_<proof_sha256[:24]> receipt only after remote :1933 DELETE (200/204/404) + local outbox purge + ov_memory.db row purge."
+      ]
+    }
+  },
+  "s3_drain_and_four_key_fencing_order": [
+    "1. mem_proxy.begin_drain(unit_root) & POST /api/lifecycle/drain -> unit returns 503 gateway_draining on /health/ready and admit*",
+    "2. sentinel.revoke(unit_root) -> WRITE_KEY invalidated immediately (401 on late external_write)",
+    "3. POST /api/lifecycle/wait-drained -> active runs & workspace file writes finish",
+    "4. vefaas_cells.revoke_and_drain(unit_root) -> workspace/outputs mirrored to host, CELL_KEY invalidated (401), KillSandbox + DescribeSandbox absence verified while .lock is held",
+    "5. POST /api/bot-unit/drain -> UnitOutboxStore flushes remaining memory_outbox rows to ov_memory_proxy (:1933) while MEMORY_KEY is still 200 OK",
+    "6. Unit child process SIGTERM & confirmed exit (returncode in {0, -SIGTERM})",
+    "7. ov_memory_proxy.revoke(unit_root) & model_proxy.revoke(unit_root) -> MEMORY_KEY and MODEL_KEY invalidated with socket.SHUT_RDWR",
+    "8. Host releases <unit_root>.lock lease -> Bot reaches 0 MiB RSS quiesced state"
+  ],
+  "compatibility_classification": {
+    "wire_portable_capabilities": [
+      {
+        "capability": "consumer_turn_delivery_and_orphan_retry",
+        "seam": "POST /api/bot-unit/admit + GET /api/threads/{thread}/runs/{run_id}[/messages]",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      },
+      {
+        "capability": "boot_permit_generation_and_writer_flock_fencing",
+        "seam": ".writer flock + .permit + .generation + GET /api/bot-unit/generation",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      },
+      {
+        "capability": "live_sqlite_wal_full_durability_verification",
+        "seam": "db/deerflow.db + GET /api/bot-unit/sqlite",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      },
+      {
+        "capability": "items_six_state_durable_work_ledger",
+        "seam": "GET/POST /api/bot-unit/items + bot_unit_items SQLite schema",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      },
+      {
+        "capability": "two_tier_openviking_memory_outbox_and_gdpr_erasure",
+        "seam": "memory_outbox SQLite table + GET /api/bot-unit/health + POST /api/bot-unit/drain + ov_memory_proxy",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      },
+      {
+        "capability": "cloud_s5_vefaas_sandbox_execution_and_writer_fencing",
+        "seam": "CELL_URL / CELL_KEY + /v1/shell/exec + VeFaaSCellRuntime",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      },
+      {
+        "capability": "sentinel_brokered_external_writes",
+        "seam": "WRITE_URL / WRITE_KEY + control.db intent fencing",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      },
+      {
+        "capability": "host_brokered_model_proxy",
+        "seam": "MODEL_URL / MODEL_KEY / MODEL_NAME OpenAI Chat Completions wire protocol",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      },
+      {
+        "capability": "external_audience_ext_thread_zero_trust_isolation",
+        "seam": "POST /api/bot-unit/admit-external + thread prefix ext-*",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      },
+      {
+        "capability": "s3_idle_drain_and_scale_to_zero_pause",
+        "seam": "POST /api/lifecycle/{drain,wait-drained} + POST /api/bot-unit/drain + SIGTERM",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      },
+      {
+        "capability": "k0_to_k3_sigkill_crash_recovery",
+        "seam": "Pump record_import / retry_orphan + unit SQLite WAL/FULL transactions",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      },
+      {
+        "capability": "deerflow_extension_bots_desk_and_operator_cli",
+        "seam": "control.sock commands (register, create, update, send, web, items, files, status, delete)",
+        "python_2x_support": true,
+        "ts_pi_durable_support": true
+      }
+    ],
+    "python_in_process_non_portable": [
+      {
+        "python_2x_construct": "deerflow_extension_api @extension(api='0.2.14') in-process FastAPI router / service registration",
+        "portable_across_process_wire": false,
+        "pi_durable_native_equivalent": "defineExtension({ name, tools, sections, hooks, wraps, tasks }) installed in createRegistry()",
+        "mitigation": "Keep host governance in deerflow-bot-host brokers; keep unit extensions thin and runtime-local."
+      },
+      {
+        "python_2x_construct": "langchain.agents.middleware.AgentMiddleware (before_agent, wrap_model_call, wrap_tool_call) & GraphBubbleUp",
+        "portable_across_process_wire": false,
+        "pi_durable_native_equivalent": "hook(GenerationTask | ToolTask | CompactionTask, { beforeRequest, beforeTool, afterTool, onYield, afterTools, afterRun }) + wrapTool / wrapSection",
+        "mitigation": "Enforce security critical invariants (audience isolation, key revocation, model restriction) in BOTH the unit extension AND the Host brokers."
+      },
+      {
+        "python_2x_construct": "langchain_core.tools.@tool & BaseChatModel Python subclasses",
+        "portable_across_process_wire": false,
+        "pi_durable_native_equivalent": "defineTool({ parameters: piSchema, replay: 'safe'|'unsafe', execute }) & @earendil-works/pi-ai Provider / Models",
+        "mitigation": "Expose external capabilities via HTTP/MCP or Host brokers ($CELL_URL, $WRITE_URL, $MEMORY_URL) rather than in-process Python callables."
+      },
+      {
+        "python_2x_construct": "LangGraph StateGraph node-level checkpoint pickle/msgpack blobs (checkpointer / store)",
+        "portable_across_process_wire": false,
+        "pi_durable_native_equivalent": "pi-durable SqliteStorage tables (pi_conversations, pi_entries, pi_tasks, pi_submissions, pi_documents, pi_document_revisions)",
+        "mitigation": "Store cross-runtime canonical state in unit workspace files, co-located SQLite tables (bot_unit_items, memory_outbox), and OpenViking :1933."
+      },
+      {
+        "python_2x_construct": "DeerMem in-process Python background debounced LLM fact extractor",
+        "portable_across_process_wire": false,
+        "pi_durable_native_equivalent": "NotebookDoc (defineDoc) deterministic/tool-driven working memory + two-tier UnitOutboxStore -> Host OpenViking Memory Proxy",
+        "mitigation": "Long-term cross-session memory extraction and indexing belong behind ov_memory_proxy (:1933), decoupling unit language from memory backend."
+      }
+    ]
+  }
+}
