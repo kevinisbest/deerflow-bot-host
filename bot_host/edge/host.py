@@ -37,11 +37,20 @@ from bot_host.units.catalog import Catalog, needs_catalog
 from bot_host.units.runtime import (
     CellRuntime,
     DockerRuntime,
+    PiDurableRuntime,
+    PiDurableVeFaaSRuntime,
     ProcessRuntime,
     VeFaaSCellRuntime,
 )
 
-BACKENDS = {'process': ProcessRuntime, 'docker': DockerRuntime, 'cells': CellRuntime, 'vefaas_cells': VeFaaSCellRuntime}
+BACKENDS = {
+    'process': ProcessRuntime,
+    'docker': DockerRuntime,
+    'cells': CellRuntime,
+    'vefaas_cells': VeFaaSCellRuntime,
+    'pi_durable': PiDurableRuntime,
+    'pi_durable_vefaas': PiDurableVeFaaSRuntime,
+}
 REVISION = re.compile('[0-9]{1,18}')
 VISIT_WAIT = 180
 VISIT_ANSWER = 60

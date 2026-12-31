@@ -36,6 +36,13 @@ from bot_host.units.root_files import (
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN = ROOT / 'unit'
 SOURCE = ROOT / os.environ.get('DEERFLOW_RUNTIME', '.runtime') / 'backend'
+PI_SIDECAR_SERVER = Path(
+    os.environ.get(
+        'BOT_PI_DURABLE_SERVER',
+        '/Users/bytedance/.gemini/antigravity/scratch/pi-durable-bot-sidecar/src/server.ts',
+    )
+)
+NODE_EXECUTABLE = os.environ.get('BOT_NODE_EXECUTABLE', 'node')
 HOST_FILES = ('.login', '.log', '.lock')
 LEVEL = re.compile('[a-z0-9/-]{1,32}', re.ASCII)
 MAX_ITEMS_ANSWER = 256 * 1024
@@ -683,6 +690,48 @@ class VeFaaSCellRuntime(ProcessRuntime):
 
     def residue(self):
         return super().residue() + self.broker.residue(self.root)
+
+
+class PiDurableRuntime(ProcessRuntime):
+    """A Node 24 TypeScript @earendil-works/pi-durable Bot unit sidecar speaking the Bot Unit wire contract."""
+
+    sidecar_server = PI_SIDECAR_SERVER
+    node_executable = NODE_EXECUTABLE
+
+    def _brokered(self, env):
+        super()._brokered(env)
+        return ()
+
+    def _launch(self, env, port, log):
+        return subprocess.Popen(
+            [self.node_executable, '--experimental-strip-types', str(self.sidecar_server), '127.0.0.1', str(port)],
+            env=env,
+            cwd=self.root,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
+
+
+class PiDurableVeFaaSRuntime(VeFaaSCellRuntime):
+    """A Node 24 TypeScript @earendil-works/pi-durable Bot unit backed by the Cloud S5 veFaaS sandbox broker."""
+
+    sidecar_server = PI_SIDECAR_SERVER
+    node_executable = NODE_EXECUTABLE
+
+    def _brokered(self, env):
+        super()._brokered(env)
+        return ()
+
+    def _launch(self, env, port, log):
+        return subprocess.Popen(
+            [self.node_executable, '--experimental-strip-types', str(self.sidecar_server), '127.0.0.1', str(port)],
+            env=env,
+            cwd=self.root,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
 
 
 NATIVE_MODEL_CONFIG = (('    use: bot:OfflineModel', '    use: native_model:NativeModel'),)
